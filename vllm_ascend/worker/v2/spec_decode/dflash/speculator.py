@@ -10,6 +10,7 @@ import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -18,8 +19,10 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.models.glm5next.adaptive import glm_verification_method
+from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_rotation_path, vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
@@ -229,6 +232,13 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
+        elif glm_verification_method(self.vllm_config) == "dflash" and get_rotation_path(self.vllm_config) is not None:
+            # Plain DFlash consumes the same rotated target features as DFlash2,
+            # but its upstream model has no post-sharing alignment hook.
+            fc = getattr(model.model, "fc", None)
+            if fc is None or not isinstance(fc.quant_method, UnquantizedLinearMethod):
+                raise ValueError("GLM QuaRot DFlash requires an unquantized auxiliary hidden-state projection")
+            align_draft_weights(model, fc, self.vllm_config)
         return model
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):

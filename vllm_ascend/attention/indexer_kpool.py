@@ -40,7 +40,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.models.glm5next.adaptive import glm_mtp_adaptive_query_len
+from vllm_ascend.models.glm5next.adaptive import glm_adaptive_query_len
 
 GLM5_NEXT_SFA_KERNEL_BLOCK_SIZE = 128
 
@@ -255,11 +255,11 @@ class _KPoolMetadataBuffers:
 class _KPoolMetadataBuilder(AttentionMetadataBuilder):
     @cached_property
     def _adaptive_query_width(self) -> int | None:
-        return glm_mtp_adaptive_query_len(self.vllm_config)
+        return glm_adaptive_query_len(self.vllm_config)
 
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
-        return glm_mtp_adaptive_query_len(vllm_config)
+        return glm_adaptive_query_len(vllm_config)
 
 
 class AscendIndexerKPoolMetadataBuilder(_KPoolMetadataBuilder):
@@ -818,7 +818,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 f"GLM-Next KPool indexing supports NoPE queries only, got qk_rope_head_dim={qk_rope_head_dim}."
             )
         parallel_config = vllm_indexer.vllm_config.parallel_config
-        self._adaptive_verification = glm_mtp_adaptive_query_len(vllm_indexer.vllm_config) is not None
+        self._adaptive_verification = glm_adaptive_query_len(vllm_indexer.vllm_config) is not None
         if parallel_config.decode_context_parallel_size > 1:
             raise NotImplementedError("GLM-Next KPool indexing does not support DCP.")
 

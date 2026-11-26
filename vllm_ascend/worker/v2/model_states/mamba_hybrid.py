@@ -40,7 +40,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.models.glm5next.adaptive import glm_mtp_adaptive_query_len
+from vllm_ascend.models.glm5next.adaptive import glm_adaptive_query_len
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer, vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -478,7 +478,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_decode_draft_tokens_np = np.full(num_reqs, -1, dtype=np.int32)
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
             has_adaptive_draft_tokens = (
-                num_draft_tokens_per_req is not None and glm_mtp_adaptive_query_len(self.vllm_config) is not None
+                num_draft_tokens_per_req is not None and glm_adaptive_query_len(self.vllm_config) is not None
             )
             if num_draft_tokens_per_req is None:
                 num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)

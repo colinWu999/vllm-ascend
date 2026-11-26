@@ -35,7 +35,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
-from vllm_ascend.models.glm5next.adaptive import glm_mtp_adaptive_query_len, validate_glm_mtp_adaptive
+from vllm_ascend.models.glm5next.adaptive import glm_adaptive_query_len, validate_glm_adaptive
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
@@ -309,8 +309,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         # KDA projections remain BF16 because fp8 checkpoints omit their scales.
-        validate_glm_mtp_adaptive(vllm_config)
-        self.use_adaptive_verification = glm_mtp_adaptive_query_len(vllm_config) is not None
+        validate_glm_adaptive(vllm_config)
+        self.use_adaptive_verification = glm_adaptive_query_len(vllm_config) is not None
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
         saved_quant_config = vllm_config.quant_config
         try:
@@ -327,7 +327,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if not 2 <= config.linear_conv_kernel_dim <= 4:
             raise ValueError("GLM AscendC causal-conv requires a kernel width in [2, 4].")
         if num_spec and config.linear_conv_kernel_dim != 4:
-            raise ValueError("GLM AscendC causal-conv requires kernel width=4 for MTP.")
+            raise ValueError("GLM AscendC causal-conv requires kernel width=4 for speculative decoding.")
         if not -5 <= config.linear_lower_bound < 0:
             raise ValueError("GLM AscendC KDA requires linear_lower_bound in [-5, 0).")
         self.pcp_group = get_pcp_group()
