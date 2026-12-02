@@ -2,12 +2,45 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
+from functools import cache
+
+import torch
+
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.fused_recurrent_kda import fused_recurrent_kda_varlen
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
 
 KDA_MAX_RECURRENT_TOKENS = 8
+
+
+@cache
+@torch.inference_mode()
+def supports_kda_cross_step_read(device: torch.device, state_dtype: torch.dtype) -> bool:
+    """Check the active native kernel once during model loading, before graph capture."""
+    # Slot 2 holds history from the previous step. With a one-token query the
+    # old kernel rejects accepted=2 and leaves output slot 1 untouched. The
+    # new kernel reads slot 2 through the two-column table and updates slot 1.
+    qk = torch.ones((1, 1, 1, 128), dtype=torch.bfloat16, device=device)
+    zeros = torch.zeros_like(qk)
+    state = torch.zeros((3, 1, 128, 128), dtype=state_dtype, device=device)
+    state[2].fill_(1)
+    run_recurrent_kda(
+        qk,
+        qk,
+        zeros,
+        zeros,
+        zeros[..., 0],
+        state,
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        torch.tensor([[1, 2]], dtype=torch.int32, device=device),
+        torch.zeros(1, dtype=torch.float32, device=device),
+        torch.zeros(128, dtype=torch.float32, device=device),
+        lower_bound=-5.0,
+        beta_is_preprocessed=False,
+        num_accepted_tokens=torch.tensor([2], dtype=torch.int32, device=device),
+    )
+    return state[1, 0, 0, 0].item() > 0
 
 
 def recurrent_kda(
