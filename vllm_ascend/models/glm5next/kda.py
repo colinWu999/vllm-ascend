@@ -35,13 +35,14 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
-from vllm_ascend.models.glm5next.adaptive import glm_adaptive_query_len, validate_glm_adaptive
+from vllm_ascend.models.glm5next.adaptive import glm_adaptive_query_len, glm_verification_method, validate_glm_adaptive
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBackend
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.ops.triton.kda.rollback import rebase_kda_state
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
@@ -311,6 +312,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # KDA projections remain BF16 because fp8 checkpoints omit their scales.
         validate_glm_adaptive(vllm_config)
         self.use_adaptive_verification = glm_adaptive_query_len(vllm_config) is not None
+        self.use_native_dspark_verification = (
+            self.use_adaptive_verification and glm_verification_method(vllm_config) == "dspark"
+        )
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
         saved_quant_config = vllm_config.quant_config
         try:
@@ -788,6 +792,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.num_spec + 1,
                 )
             else:
+                native_dspark = getattr(self, "use_native_dspark_verification", False)
+                starts = spec_query_start_loc[: num_spec_decodes + 1]
+                if native_dspark:
+                    num_accepted_tokens = rebase_kda_state(
+                        recurrent_state, starts, spec_state_indices_tensor, num_accepted_tokens
+                    )
                 spec_output = recurrent_kda(
                     rearrange(q_spec),
                     rearrange(k_spec),
@@ -795,13 +805,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     g1_spec,
                     beta_spec,
                     recurrent_state,
-                    spec_query_start_loc[: num_spec_decodes + 1],
+                    starts,
                     spec_state_indices_tensor,
                     self.A_log,
                     self.dt_bias,
                     lower_bound,
                     num_accepted_tokens,
-                    use_triton=adaptive,
+                    use_triton=adaptive and not native_dspark,
                     output_buffer=verify_out,
                 )
             if verify_out is None:
