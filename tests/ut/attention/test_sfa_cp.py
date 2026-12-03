@@ -1186,7 +1186,7 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
     impl.indexer = Mock(return_value=torch.zeros(len(local), 1, 1, dtype=torch.int32))
     impl._execute_sparse_flash_attention_process = Mock(return_value=hidden)
     impl._v_up_proj = lambda values: values
-    impl._finalize_o_proj = lambda values, output: output.copy_(values)
+    impl.o_proj = lambda values: (values, None)
 
     def quantize(values, *_args, **_kwargs):
         rows = len(values)
@@ -1229,7 +1229,6 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
             sparse_mla, "get_forward_context", return_value=SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)
         ),
         patch.object(sparse_mla, "wait_for_kv_layer_from_connector"),
-        patch.object(sparse_mla, "notify_kv_cache_written"),
         patch.object(sparse_mla, "attention_transfer_window", side_effect=nullcontext),
         patch.object(sparse_mla, "maybe_save_kv_layer_to_connector"),
     ):
@@ -2231,7 +2230,6 @@ def _run_fused_forward(impl, hidden, cache, slots, metadata, preprocess_type=Pre
     metadata.cum_query_lens = metadata.seq_lens = torch.tensor([hidden.shape[0]])
     with (
         patch("vllm_ascend.attention.sfa_v1.wait_for_kv_layer_from_connector"),
-        patch("vllm_ascend.attention.sfa_v1.notify_kv_cache_written"),
         patch("vllm_ascend.attention.sfa_v1.attention_transfer_window"),
         patch("vllm_ascend.attention.sfa_v1.maybe_save_kv_layer_to_connector"),
     ):
@@ -2433,7 +2431,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     impl.has_indexer = True
     impl.skip_topk = impl.use_index_cache = False
     impl.layer_name = "layer"
-    impl._dcp_interleave_size, impl._dcp_index_topk = 1, 1
+    impl._dcp_index_topk = 1
     impl._remap_sparse_indices = Mock(side_effect=lambda indices: indices)
     dcp = SimpleNamespace(world_size=4 if pcp_enabled else 2, unique_name="dcp")
     pcp = SimpleNamespace(world_size=2 if pcp_enabled else 1, unique_name="pcp")
@@ -2540,7 +2538,6 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
         patch("vllm_ascend.attention.context_parallel.sfa_cp.enable_sfa_dcp_force_tmajor_restore", return_value=False),
         patch("torch.ops.vllm.dcp_a2a_fused", side_effect=merge),
         patch("vllm_ascend.attention.sfa_v1.wait_for_kv_layer_from_connector"),
-        patch("vllm_ascend.attention.sfa_v1.notify_kv_cache_written"),
         patch("vllm_ascend.attention.sfa_v1.attention_transfer_window"),
         patch("vllm_ascend.attention.sfa_v1.maybe_save_kv_layer_to_connector"),
     ):

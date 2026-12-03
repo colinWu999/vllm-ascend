@@ -39,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
+from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -188,7 +189,13 @@ class MooncakeMetadataThread(threading.Thread):
                 for tp_rank, worker_metadata in workers_by_tp_rank.items():
                     mismatched_fields = [
                         field_name
-                        for field_name in ("block_size", "num_blocks", "cp_kv_cache_interleave_size")
+                        for field_name in (
+                            "block_size",
+                            "num_blocks",
+                            "cp_kv_cache_interleave_size",
+                            "hisparse_host_layers",
+                            "hisparse_shared_host",
+                        )
                         if getattr(worker_metadata, field_name) != getattr(reference, field_name)
                     ]
                     if mismatched_fields:
@@ -216,11 +223,15 @@ class MooncakeMetadataThread(threading.Thread):
                         )
                     if reference_layer_names is None:
                         reference_layer_names = worker_layer_names
-                    elif not self.use_kv_pp and worker_layer_names != reference_layer_names:
-                        raise ValueError(
-                            "Mooncake workers expose different KV-cache layers while KVPP is disabled: "
-                            f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
-                        )
+                    elif not self.use_kv_pp:
+                        expected = reference_layer_names
+                        if reference.hisparse_shared_host and tp_rank != 0:
+                            expected = expected.difference(reference.hisparse_host_layers)
+                        if worker_layer_names != expected:
+                            raise ValueError(
+                                "Mooncake workers expose different KV-cache layers while KVPP is disabled: "
+                                f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
+                            )
                     for local_layer_index, layer_name in enumerate(worker_metadata.layer_names):
                         layer_signature = (
                             worker_metadata.group_indices[local_layer_index],
@@ -302,6 +313,7 @@ class MooncakeMetadataThread(threading.Thread):
                 metadata_by_pcp_rank[pcp_rank] = MooncakePCPTransferMetadata(metadata_by_tp_rank=metadata_by_tp_rank)
 
             merged[pp_rank] = MooncakePPTransferMetadata(
+                hisparse_host_layers=reference.hisparse_host_layers,
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
@@ -338,7 +350,7 @@ class MooncakeMetadataThread(threading.Thread):
             self.ready_event.set()
 
     def _run_busy_loop(self, sock: Any) -> None:
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while not self.stop_event.is_set():
             try:
                 frames = sock.recv_multipart()
@@ -534,16 +546,14 @@ class MooncakeBaseConnectorScheduler:
         request._all_token_ids.pop()
         request.num_prompt_tokens -= 1
         request.max_tokens = 1
+        hash_block_size = self.kv_cache_config.hash_block_size
+        assert hash_block_size is not None
+        lookahead = self.vllm_config.num_hash_lookahead_tokens
         truncate_hashes = getattr(request, "truncate_block_hashes", None)
         if callable(truncate_hashes):
-            # The engine resolves hash geometry before creating the connector.
-            hash_block_size = self.kv_cache_config.hash_block_size
-            assert hash_block_size is not None
-            truncate_hashes(hash_block_size, self.vllm_config.num_hash_lookahead_tokens)
+            truncate_hashes(hash_block_size, lookahead)
         else:
-            # Older vLLM versions do not provide incremental hash truncation.
-            request.block_hashes.clear()
-        request.update_block_hashes()
+            truncate_block_hashes_fallback(request, hash_block_size, lookahead)
         params["_p_side_truncated"] = True
 
     def on_new_request(self, request: "Request") -> None:
@@ -560,11 +570,13 @@ class MooncakeBaseConnectorScheduler:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         raise NotImplementedError
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
-        """Return prompt tokens that will be loaded from a remote producer."""
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
+        """Return remote prompt tokens, allowing subclasses to defer admission."""
         params = request.kv_transfer_params
         logger.debug(
-            "MooncakeConnector get_num_new_matched_tokens: num_computed_tokens=%s, kv_transfer_params=%s",
+            "MooncakeConnector get_num_new_matched_tokens: request_id=%s, num_computed_tokens=%s, "
+            "kv_transfer_params=%s",
+            request.request_id,
             num_computed_tokens,
             params,
         )

@@ -33,7 +33,7 @@ from vllm_ascend.ascend_config import DyntraLBConfig
 from vllm_ascend.core.scheduler_output import make_cached_request_data
 from vllm_ascend.utils import vllm_version_is
 
-if not vllm_version_is("0.33.0"):
+if not vllm_version_is("0.34.0"):
     from vllm.v1.core.sched.output import IterationDetails
 
 if TYPE_CHECKING:
@@ -144,6 +144,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         self.modifications: dict | None = None
         self.lb_freeze: bool = False
         self._lb_paused_req_ids: set[str] = set()
+        self._pending_lb_paused_req_ids: set[str] = set()
         self._lb_kv_prefetch_enabled: bool = False
         self._lb_admission_candidates: list[Request] = []
         self._lb_admit_req_ids: set[str] | None = None
@@ -356,6 +357,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         drop_stale_output: bool = False,
     ) -> None:
         self._lb_paused_req_ids.discard(request.request_id)
+        self._pending_lb_paused_req_ids.discard(request.request_id)
         if hasattr(request, "num_stale_output_tokens"):
             super()._preempt_request(
                 request,
@@ -376,6 +378,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         assert request.status == RequestStatus.RUNNING, "Only running requests can be lb-paused"
         request.status = RequestStatus.PREEMPTED
         self._lb_paused_req_ids.add(request.request_id)
+        self._pending_lb_paused_req_ids.add(request.request_id)
         if self._enable_diagnostics:
             logger.info("DYNTRA_LB_PAUSE request_id=%s", request.request_id)
         if self.log_stats:
@@ -389,6 +392,16 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         super()._update_after_schedule(scheduler_output)
         for req_id in scheduler_output.num_scheduled_tokens:
             self._lb_paused_req_ids.discard(req_id)
+        if self._pending_lb_paused_req_ids:
+            # Evict worker-side RequestState slots for LB-paused requests after
+            # KV/EC connector metadata has been built so physical KV blocks stay
+            # retained while replacement requests can claim slots. Assign a new
+            # set rather than mutating in place so connector metadata holding a
+            # reference to preempted_req_ids stays untouched.
+            scheduler_output.preempted_req_ids = (
+                set(scheduler_output.preempted_req_ids or ()) | self._pending_lb_paused_req_ids
+            )
+            self._pending_lb_paused_req_ids = set()
 
     def _free_request(
         self,
@@ -396,6 +409,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         delay_free_blocks: bool = False,
     ) -> dict[str, Any] | None | tuple[dict[str, Any] | None, dict[str, Any] | None]:
         self._lb_paused_req_ids.discard(request.request_id)
+        self._pending_lb_paused_req_ids.discard(request.request_id)
         return super()._free_request(request, delay_free_blocks)
 
 
@@ -421,7 +435,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         preempted_reqs: list[Request] = []
 
         iteration_details = None
-        if not vllm_version_is("0.33.0") and (
+        if not vllm_version_is("0.34.0") and (
             (self.log_stats and self.observability_config.enable_logging_iteration_details)
             or self.vllm_config.profiler_config.profiler is not None
         ):
@@ -1100,33 +1114,22 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         assert len(scheduled_new_reqs) + len(scheduled_resumed_reqs) + len(scheduled_running_reqs) <= len(self.running)
 
         # Construct the scheduler output.
-        if not vllm_version_is("0.33.0") or self.use_v2_model_runner:
-            scheduled_new_reqs.extend(scheduled_resumed_reqs)
-            scheduled_resumed_reqs.clear()
-            new_reqs_data = [
-                NewRequestData.from_request(
-                    req,
-                    req_to_new_blocks[req.request_id].get_block_ids(),
-                    req._all_token_ids,
-                    uses_mrope=self.model_uses_mrope,
-                )
-                for req in scheduled_new_reqs
-            ]
-        else:
-            new_reqs_data = [
-                NewRequestData.from_request(
-                    req,
-                    req_to_new_blocks[req.request_id].get_block_ids(),
-                    uses_mrope=self.model_uses_mrope,
-                )
-                for req in scheduled_new_reqs
-            ]
+        scheduled_new_reqs.extend(scheduled_resumed_reqs)
+        scheduled_resumed_reqs.clear()
+        new_reqs_data = [
+            NewRequestData.from_request(
+                req,
+                req_to_new_blocks[req.request_id].get_block_ids(),
+                req._all_token_ids,
+                uses_mrope=self.model_uses_mrope,
+            )
+            for req in scheduled_new_reqs
+        ]
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = make_cached_request_data(
                 self,
                 scheduled_running_reqs,
-                scheduled_resumed_reqs,
                 num_scheduled_tokens,
                 scheduled_spec_decode_tokens,
                 req_to_new_blocks,
@@ -1134,7 +1137,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             )
 
         schedule_metadata: dict[str, Any] = {}
-        if not vllm_version_is("0.33.0"):
+        if not vllm_version_is("0.34.0"):
             if iteration_details is not None:
                 iteration_details.num_prefill_requests = (
                     len(num_scheduled_tokens) - iteration_details.num_decode_requests
@@ -1142,12 +1145,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 iteration_details.num_prefill_tokens = total_num_scheduled_tokens - iteration_details.num_decode_tokens
                 iteration_details.num_encoder_inputs = num_scheduled_encoder_inputs
                 iteration_details.num_encoder_output_tokens = self.max_num_encoder_input_tokens - encoder_compute_budget
-            schedule_metadata = {"iteration_details": iteration_details}
-
-        # Record the request ids that were scheduled in this step (MRV1-only).
-        if vllm_version_is("0.33.0") and not self.use_v2_model_runner:
-            self.prev_step_scheduled_req_ids.clear()
-            self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
+            schedule_metadata["iteration_details"] = iteration_details
 
         # Drain every step, including without a connector, to avoid stale
         # Mamba boundary offers. Snapshot exact current block tables for the
@@ -1182,7 +1180,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(num_scheduled_tokens)]
 
-        if vllm_version_is("0.33.0"):
+        if vllm_version_is("0.34.0"):
             scheduled_encoder_input_stats = None
             if self.log_stats and self.observability_config.enable_logging_iteration_details:
                 scheduled_encoder_input_stats = self._make_scheduled_encoder_input_stats(scheduled_encoder_inputs)
