@@ -40,16 +40,10 @@ from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.adaptive import glm_adaptive_query_len, glm_verification_method, validate_glm_adaptive
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
-from vllm_ascend.models.glm5next.ops.kda import (
-    KDA_MAX_RECURRENT_TOKENS,
-    chunk_kda,
-    recurrent_kda,
-    supports_kda_cross_step_read,
-)
+from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
-from vllm_ascend.ops.triton.kda.rollback import rebase_kda_state
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
@@ -393,7 +387,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         validate_glm_adaptive(vllm_config)
         self.use_adaptive_verification = glm_adaptive_query_len(vllm_config) is not None
         self.use_native_dspark_verification = (
-            self.use_adaptive_verification and glm_verification_method(vllm_config) == "dspark"
+            self.use_adaptive_verification and glm_verification_method(vllm_config) == "dspark" and is_950()
         )
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
         saved_quant_config = vllm_config.quant_config
@@ -414,12 +408,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             raise ValueError("GLM AscendC causal-conv requires kernel width=4 for speculative decoding.")
         if not -5 <= config.linear_lower_bound < 0:
             raise ValueError("GLM AscendC KDA requires linear_lower_bound in [-5, 0).")
-        self.dspark_reads_checkpoint_directly = (
-            self.use_native_dspark_verification
-            and not self.use_recoverssm
-            and is_950()
-            and supports_kda_cross_step_read(torch.device("npu", torch.npu.current_device()), self.get_state_dtype()[1])
-        )
         self.pcp_group = get_pcp_group()
         self.pcp_size = self.pcp_group.world_size
         self.pcp_rank = self.pcp_group.rank_in_group
@@ -886,10 +874,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             else:
                 native_dspark = getattr(self, "use_native_dspark_verification", False)
                 starts = spec_query_start_loc[: num_spec_decodes + 1]
-                if native_dspark and not self.dspark_reads_checkpoint_directly:
-                    num_accepted_tokens = rebase_kda_state(
-                        recurrent_state, starts, spec_state_indices_tensor, num_accepted_tokens
-                    )
                 spec_output = recurrent_kda(
                     rearrange(q_spec),
                     rearrange(k_spec),
